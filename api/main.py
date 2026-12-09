@@ -23,7 +23,7 @@ from typing import Any
 import sys
 
 import httpx
-from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -68,6 +68,11 @@ stats: dict[str, Any] = {
     "catalog_size": 0,
 }
 data_source: dict[str, str] = {"mode": "celestrak"}
+# Last reading per satellite, so detection never compares different objects.
+last_reading_by_sat: dict[Any, dict] = {}
+# Ground truth vs detector output (only meaningful for the synthetic source,
+# which labels the anomalies it injects).
+detection_metrics: dict[str, int] = {"true_positive": 0, "false_positive": 0, "false_negative": 0, "true_negative": 0}
 
 MAX_HISTORY = 500
 MAX_ANOMALY_LOG = 200
@@ -103,7 +108,13 @@ def synthetic_catalog_positions(limit: int = 300) -> list[dict]:
                 base["velocity_km_s"] = random.uniform(0, 30)
                 base["anomaly"] = "impossible_coords"
             else:
-                base["anomaly"] = "connectivity_loss"
+                stale = last_reading_by_sat.get(sat.norad_id)
+                if stale is not None:
+                    for f in ("latitude", "longitude", "altitude_km", "velocity_km_s"):
+                        base[f] = stale[f]
+                    base["anomaly"] = "connectivity_loss"
+                else:
+                    base["anomaly"] = None  # nothing to repeat yet
         else:
             base["latitude"] += random.gauss(0, 0.15)
             base["longitude"] += random.gauss(0, 0.15)
@@ -183,81 +194,103 @@ ANOMALY_DESCRIPTIONS = {
 }
 
 
-def detect_anomalies(reading: dict, history: list[dict]) -> list[dict]:
-    anomalies = []
+# Detection thresholds. Residuals are measured against the SGP4 prediction for
+# the same satellite, so they are independent of orbit type (LEO/MEO/GEO).
+RESIDUAL_WARN_KM = 150.0      # ground-distance error that raises a warning
+RESIDUAL_CRIT_KM = 500.0      # ... and a critical alert
+ALTITUDE_RESIDUAL_KM = 20.0   # altitude error vs prediction
+MIN_ALTITUDE_KM = 100.0       # below this nothing stays in orbit
+MAX_ALTITUDE_KM = 50000.0     # above GEO (~35,786 km) with margin
+MIN_SPEED_KM_S = 1.0          # GEO is ~3.07 km/s
+MAX_SPEED_KM_S = 11.0         # LEO is ~7.8 km/s; above this is unphysical
+KM_PER_DEG = EARTH_RADIUS_KM * math.pi / 180
+
+
+def ground_distance_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Great-circle distance between two surface points (haversine)."""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dphi = p2 - p1
+    dlmb = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dlmb / 2) ** 2
+    return 2 * EARTH_RADIUS_KM * math.asin(min(1.0, math.sqrt(a)))
+
+
+def _make_anomaly(kind: str, severity: str, reading: dict, details: str) -> dict:
+    return {
+        "id": str(uuid.uuid4()),
+        "type": kind,
+        "severity": severity,
+        "timestamp": reading["timestamp"],
+        "description": ANOMALY_DESCRIPTIONS[kind],
+        "details": details,
+        "reading_id": reading.get("id", ""),
+        "latitude": reading["latitude"],
+        "longitude": reading["longitude"],
+        "norad_id": reading.get("norad_id"),
+        "name": reading.get("name"),
+    }
+
+
+def detect_anomalies(
+    reading: dict,
+    prev: dict | None = None,
+    expected: dict | None = None,
+) -> list[dict]:
+    """Detect anomalies in one reading.
+
+    prev is the previous reading of the *same* satellite (never another one).
+    expected is the SGP4-predicted position of that satellite at the reading's
+    timestamp, if the satellite is in the catalog.
+    """
+    anomalies: list[dict] = []
     lat = reading["latitude"]
     lon = reading["longitude"]
     alt = reading["altitude_km"]
     vel = reading["velocity_km_s"]
     ts = reading["timestamp"]
-    norad_id = reading.get("norad_id")
-    sat_name = reading.get("name")
 
+    # 1. Physically impossible values (valid for any orbit regime).
     reasons = []
     if abs(lat) > 90:
         reasons.append(f"latitude {lat}° outside +/-90° range")
     if abs(lon) > 180:
         reasons.append(f"longitude {lon}° outside +/-180° range")
-    if alt < 100 or alt > 1000:
-        reasons.append(f"altitude {alt} km outside LEO range (100-1000 km)")
-    if vel < 5.0 or vel > 10.0:
-        reasons.append(f"velocity {vel} km/s outside orbital range (5-10 km/s)")
-
+    if alt < MIN_ALTITUDE_KM or alt > MAX_ALTITUDE_KM:
+        reasons.append(f"altitude {alt} km outside {MIN_ALTITUDE_KM:.0f}-{MAX_ALTITUDE_KM:.0f} km")
+    if vel < MIN_SPEED_KM_S or vel > MAX_SPEED_KM_S:
+        reasons.append(f"velocity {vel} km/s outside {MIN_SPEED_KM_S}-{MAX_SPEED_KM_S} km/s")
     if reasons:
-        anomalies.append({
-            "id": str(uuid.uuid4()),
-            "type": "impossible_coords",
-            "severity": "critical",
-            "timestamp": ts,
-            "description": ANOMALY_DESCRIPTIONS["impossible_coords"],
-            "details": "; ".join(reasons),
-            "reading_id": reading.get("id", ""),
-            "latitude": lat,
-            "longitude": lon,
-            "norad_id": norad_id,
-            "name": sat_name,
-        })
+        anomalies.append(_make_anomaly("impossible_coords", "critical", reading, "; ".join(reasons)))
+        # Position is garbage; residual checks below would only add noise.
+        return anomalies
 
-    if len(history) >= 2:
-        prev = history[-1]
-        if prev["timestamp"] == ts or (prev["latitude"] == lat and prev["longitude"] == lon):
-            anomalies.append({
-                "id": str(uuid.uuid4()),
-                "type": "connectivity_loss",
-                "severity": "warning",
-                "timestamp": ts,
-                "description": ANOMALY_DESCRIPTIONS["connectivity_loss"],
-                "details": f"Position identical to previous reading at {prev['timestamp']}",
-                "reading_id": reading.get("id", ""),
-                "latitude": lat,
-                "longitude": lon,
-                "norad_id": norad_id,
-                "name": sat_name,
-            })
+    # 2. Stale telemetry: same coordinates as this satellite's previous reading.
+    if prev is not None and ts > prev["timestamp"] and prev["latitude"] == lat and prev["longitude"] == lon:
+        anomalies.append(_make_anomaly(
+            "connectivity_loss", "warning", reading,
+            f"Position identical to previous reading at {prev['timestamp']}",
+        ))
 
-    if len(history) >= 2:
-        prev = history[-1]
+    # 3. Deviation from the predicted orbit.
+    if expected is not None:
+        dist = ground_distance_km(lat, lon, expected["latitude"], expected["longitude"])
+        dalt = abs(alt - expected["altitude_km"])
+        if dist > RESIDUAL_WARN_KM or dalt > ALTITUDE_RESIDUAL_KM:
+            severity = "critical" if dist > RESIDUAL_CRIT_KM else "warning"
+            anomalies.append(_make_anomaly(
+                "orbital_deviation", severity, reading,
+                f"{dist:.0f} km ground error and {dalt:.1f} km altitude error vs SGP4 prediction",
+            ))
+    elif prev is not None and ts > prev["timestamp"]:
+        # No orbit model for this object: fall back to a speed-based jump check.
         dt = ts - prev["timestamp"]
-        if dt > 0:
-            dlat = abs(lat - prev["latitude"])
-            dlon = abs(lon - prev["longitude"])
-            expected_deg_per_sec = (ISS_SPEED_KM_S / (EARTH_RADIUS_KM * math.pi / 180))
-            max_expected = expected_deg_per_sec * dt * 1.5
-
-            if dlat > max_expected or dlon > max_expected:
-                anomalies.append({
-                    "id": str(uuid.uuid4()),
-                    "type": "orbital_deviation",
-                    "severity": "critical" if (dlat > max_expected * 3 or dlon > max_expected * 3) else "warning",
-                    "timestamp": ts,
-                    "description": ANOMALY_DESCRIPTIONS["orbital_deviation"],
-                    "details": f"Position jumped {dlat:.2f}° lat, {dlon:.2f}° lon in {dt}s (max expected: {max_expected:.2f}°)",
-                    "reading_id": reading.get("id", ""),
-                    "latitude": lat,
-                    "longitude": lon,
-                    "norad_id": norad_id,
-                    "name": sat_name,
-                })
+        moved = ground_distance_km(lat, lon, prev["latitude"], prev["longitude"])
+        max_expected = MAX_SPEED_KM_S * dt * 1.5
+        if moved > max_expected:
+            anomalies.append(_make_anomaly(
+                "orbital_deviation", "critical", reading,
+                f"Position jumped {moved:.0f} km in {dt}s (max plausible: {max_expected:.0f} km)",
+            ))
 
     return anomalies
 
@@ -350,6 +383,33 @@ def fetch_synthetic_positions() -> list[dict]:
         return []
 
 
+def _sat_key(reading: dict) -> Any:
+    return reading.get("norad_id", "iss")
+
+
+def _record_detection(injected: bool, detected: bool) -> None:
+    if injected and detected:
+        detection_metrics["true_positive"] += 1
+    elif injected:
+        detection_metrics["false_negative"] += 1
+    elif detected:
+        detection_metrics["false_positive"] += 1
+    else:
+        detection_metrics["true_negative"] += 1
+
+
+def reset_state() -> None:
+    position_history.clear()
+    anomaly_log.clear()
+    last_reading_by_sat.clear()
+    last_seen_db_ts["ts"] = 0
+    for k in detection_metrics:
+        detection_metrics[k] = 0
+    stats["total_readings"] = 0
+    stats["total_anomalies"] = 0
+    stats["anomalies_by_type"] = {"orbital_deviation": 0, "connectivity_loss": 0, "impossible_coords": 0}
+
+
 async def process_reading(reading: dict) -> None:
     position_history.append(reading)
     if len(position_history) > MAX_HISTORY:
@@ -357,7 +417,17 @@ async def process_reading(reading: dict) -> None:
 
     stats["total_readings"] += 1
 
-    anomalies = detect_anomalies(reading, position_history[:-1])
+    key = _sat_key(reading)
+    prev = last_reading_by_sat.get(key)
+    expected = None
+    sat = catalog.entries.get(reading.get("norad_id"))
+    if sat is not None:
+        expected = propagate_satellite(sat, reading["timestamp"])
+    anomalies = detect_anomalies(reading, prev, expected)
+    last_reading_by_sat[key] = reading
+
+    if reading.get("source") == "synthetic":
+        _record_detection(bool(reading.get("anomaly")), bool(anomalies))
 
     for a in anomalies:
         anomaly_log.append(a)
@@ -421,6 +491,16 @@ async def _poll_loop() -> None:
                         if kind == "impossible_coords":
                             base["latitude"] = random.uniform(-180, 180)
                             base["longitude"] = random.uniform(-360, 360)
+                        elif kind == "orbital_deviation":
+                            base["latitude"] += random.choice([-1, 1]) * random.uniform(3, 10)
+                            base["longitude"] += random.choice([-1, 1]) * random.uniform(3, 10)
+                        else:
+                            stale = last_reading_by_sat.get(sat.norad_id)
+                            if stale is not None:
+                                for f in ("latitude", "longitude", "altitude_km", "velocity_km_s"):
+                                    base[f] = stale[f]
+                            else:
+                                base["anomaly"] = None  # nothing to repeat yet
                     else:
                         base["anomaly"] = None
                     await process_reading(base)
@@ -460,6 +540,16 @@ app.add_middleware(
 # REST endpoints
 # ---------------------------------------------------------------------------
 
+def detection_metrics_summary() -> dict:
+    m = detection_metrics
+    tp, fp, fn = m["true_positive"], m["false_positive"], m["false_negative"]
+    return {
+        **m,
+        "precision": round(tp / (tp + fp), 3) if tp + fp else None,
+        "recall": round(tp / (tp + fn), 3) if tp + fn else None,
+    }
+
+
 @app.get("/api/status")
 async def get_status() -> dict:
     return {
@@ -469,6 +559,7 @@ async def get_status() -> dict:
         "anomaly_log_length": len(anomaly_log),
         "catalog_size": len(catalog.entries),
         "catalog_stale": is_catalog_stale(),
+        "detection_metrics": detection_metrics_summary(),
     }
 
 
@@ -485,14 +576,9 @@ async def get_anomalies(limit: int = 50) -> list[dict]:
 @app.post("/api/source/{mode}")
 async def set_source(mode: str) -> dict:
     if mode not in ("celestrak", "live", "synthetic"):
-        return {"error": "mode must be 'celestrak', 'live', or 'synthetic'"}
+        raise HTTPException(status_code=400, detail="mode must be 'celestrak', 'live', or 'synthetic'")
     data_source["mode"] = mode
-    position_history.clear()
-    anomaly_log.clear()
-    last_seen_db_ts["ts"] = 0
-    stats["total_readings"] = 0
-    stats["total_anomalies"] = 0
-    stats["anomalies_by_type"] = {"orbital_deviation": 0, "connectivity_loss": 0, "impossible_coords": 0}
+    reset_state()
     stats["source"] = mode
     await manager.broadcast({"type": "source_changed", "source": mode})
     return {"source": mode}

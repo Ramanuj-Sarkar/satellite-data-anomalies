@@ -25,6 +25,7 @@ import sys
 import httpx
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.concurrency import run_in_threadpool
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -32,6 +33,7 @@ from catalog import (
     catalog,
     fetch_catalog,
     is_catalog_stale,
+    should_refresh,
     propagate_all,
     propagate_satellite,
     screen_conjunctions,
@@ -68,6 +70,9 @@ stats: dict[str, Any] = {
     "catalog_size": 0,
 }
 data_source: dict[str, str] = {"mode": "celestrak"}
+# Suppress repeats of the same alert for the same satellite (catalog-wide scans).
+ALERT_COOLDOWN_S = 600
+last_alert: dict[tuple[Any, str], int] = {}
 # Last reading per satellite, so detection never compares different objects.
 last_reading_by_sat: dict[Any, dict] = {}
 # Ground truth vs detector output (only meaningful for the synthetic source,
@@ -402,6 +407,7 @@ def reset_state() -> None:
     position_history.clear()
     anomaly_log.clear()
     last_reading_by_sat.clear()
+    last_alert.clear()
     last_seen_db_ts["ts"] = 0
     for k in detection_metrics:
         detection_metrics[k] = 0
@@ -410,39 +416,92 @@ def reset_state() -> None:
     stats["anomalies_by_type"] = {"orbital_deviation": 0, "connectivity_loss": 0, "impossible_coords": 0}
 
 
-async def process_reading(reading: dict) -> None:
+def _cooldown_ok(key: Any, atype: str, ts: int) -> bool:
+    prev = last_alert.get((key, atype))
+    if prev is not None and ts - prev < ALERT_COOLDOWN_S:
+        return False
+    last_alert[(key, atype)] = ts
+    return True
+
+
+def _score(reading: dict) -> list[dict]:
+    """Run detection on one reading and update counters/logs (no I/O)."""
+    key = _sat_key(reading)
+    prev = last_reading_by_sat.get(key)
+    expected = None
+    if reading.get("source") != "celestrak":
+        # A celestrak reading *is* the SGP4 prediction, so comparing is vacuous.
+        sat = catalog.entries.get(reading.get("norad_id"))
+        if sat is not None:
+            expected = propagate_satellite(sat, reading["timestamp"])
+    anomalies = detect_anomalies(reading, prev, expected)
+    last_reading_by_sat[key] = reading
+
+    if reading.get("source") == "celestrak":
+        anomalies = [a for a in anomalies if _cooldown_ok(key, a["type"], reading["timestamp"])]
+    if reading.get("source") == "synthetic":
+        _record_detection(bool(reading.get("anomaly")), bool(anomalies))
+
+    stats["total_readings"] += 1
+    for a in anomalies:
+        anomaly_log.append(a)
+        stats["total_anomalies"] += 1
+        if a["type"] in stats["anomalies_by_type"]:
+            stats["anomalies_by_type"][a["type"]] += 1
+    if len(anomaly_log) > MAX_ANOMALY_LOG:
+        del anomaly_log[:len(anomaly_log) - MAX_ANOMALY_LOG]
+    return anomalies
+
+
+def _push_history(reading: dict) -> None:
     position_history.append(reading)
     if len(position_history) > MAX_HISTORY:
         del position_history[:len(position_history) - MAX_HISTORY]
 
-    stats["total_readings"] += 1
 
-    key = _sat_key(reading)
-    prev = last_reading_by_sat.get(key)
-    expected = None
-    sat = catalog.entries.get(reading.get("norad_id"))
-    if sat is not None:
-        expected = propagate_satellite(sat, reading["timestamp"])
-    anomalies = detect_anomalies(reading, prev, expected)
-    last_reading_by_sat[key] = reading
+def _stats_snapshot() -> dict:
+    return {**stats, "source": data_source["mode"], "catalog_size": len(catalog.entries)}
 
-    if reading.get("source") == "synthetic":
-        _record_detection(bool(reading.get("anomaly")), bool(anomalies))
 
-    for a in anomalies:
-        anomaly_log.append(a)
-        stats["total_anomalies"] += 1
-        atype = a["type"]
-        if atype in stats["anomalies_by_type"]:
-            stats["anomalies_by_type"][atype] += 1
-    if len(anomaly_log) > MAX_ANOMALY_LOG:
-        del anomaly_log[:len(anomaly_log) - MAX_ANOMALY_LOG]
-
+async def process_reading(reading: dict) -> None:
+    _push_history(reading)
+    anomalies = _score(reading)
     await manager.broadcast({
         "type": "position_update",
         "reading": reading,
         "anomalies": anomalies,
-        "stats": {**stats, "source": data_source["mode"], "catalog_size": len(catalog.entries)},
+        "stats": _stats_snapshot(),
+    })
+
+
+TRACKED_NORAD_ID = 25544  # ISS: kept in position_history / REST history
+
+
+def _catalog_readings() -> list[dict]:
+    """SGP4-propagate the whole catalog (CPU-bound; run in a worker thread)."""
+    readings = propagate_all()
+    for r in readings:
+        r["id"] = str(uuid.uuid4())
+        r["source"] = "celestrak"
+        r["anomaly"] = None
+    return readings
+
+
+async def process_catalog_scan() -> None:
+    """Score every catalog satellite once and broadcast a single batch."""
+    readings = await run_in_threadpool(_catalog_readings)
+    if not readings:
+        return
+    anomalies: list[dict] = []
+    for r in readings:
+        anomalies.extend(_score(r))
+        if r["norad_id"] == TRACKED_NORAD_ID:
+            _push_history(r)
+    await manager.broadcast({
+        "type": "position_batch",
+        "readings": readings,
+        "anomalies": anomalies,
+        "stats": _stats_snapshot(),
     })
 
 
@@ -452,19 +511,11 @@ async def _poll_loop() -> None:
         stats["source"] = mode
 
         if mode == "celestrak":
-            if is_catalog_stale():
+            if should_refresh():
                 await fetch_catalog()
                 stats["catalog_size"] = len(catalog.entries)
 
-            # Propagate ISS (NORAD 25544) as the tracked object
-            iss = catalog.entries.get(25544)
-            if iss:
-                pos = propagate_satellite(iss)
-                if pos:
-                    pos["id"] = str(uuid.uuid4())
-                    pos["source"] = "celestrak"
-                    pos["anomaly"] = None
-                    await process_reading(pos)
+            await process_catalog_scan()
 
             await asyncio.sleep(CELESTRAK_POLL_INTERVAL)
 
@@ -593,9 +644,39 @@ async def get_source() -> dict:
 # Catalog endpoints
 # ---------------------------------------------------------------------------
 
+_cache: dict[tuple, tuple[float, Any]] = {}
+_cache_locks: dict[tuple, asyncio.Lock] = {}
+_CACHE_MAX_KEYS = 64
+
+
+async def cached_in_thread(key: tuple, ttl: float, fn, *args) -> Any:
+    """Run a CPU-bound fn in a worker thread and cache its result for ttl seconds.
+
+    Concurrent callers for the same key share one computation.
+    """
+    hit = _cache.get(key)
+    if hit and time.monotonic() - hit[0] < ttl:
+        return hit[1]
+    lock = _cache_locks.setdefault(key, asyncio.Lock())
+    async with lock:
+        hit = _cache.get(key)
+        if hit and time.monotonic() - hit[0] < ttl:
+            return hit[1]
+        value = await run_in_threadpool(fn, *args)
+        if len(_cache) >= _CACHE_MAX_KEYS:
+            _cache.clear()
+            _cache_locks.clear()
+        _cache[key] = (time.monotonic(), value)
+        return value
+
+
+POSITIONS_TTL_S = 5.0
+SCREENING_TTL_S = 15.0
+
+
 @app.get("/api/catalog/search")
 async def catalog_search(q: str = Query(..., min_length=1), limit: int = 50) -> list[dict]:
-    if is_catalog_stale() or not catalog.entries:
+    if should_refresh():
         await fetch_catalog()
     return search_catalog(q, limit)
 
@@ -624,25 +705,34 @@ async def catalog_propagate(
 
 
 @app.get("/api/catalog/positions")
-async def catalog_positions(limit: int = 200) -> list[dict]:
+async def catalog_positions(limit: int = Query(200, ge=1, le=1000)) -> list[dict]:
     """Propagate all catalog satellites to current time.
 
     In synthetic mode, returns noisy positions with injected anomalies
     while keeping the same satellite list as CelesTrak.
     """
-    if is_catalog_stale() or not catalog.entries:
+    if should_refresh():
         await fetch_catalog()
     if data_source["mode"] == "synthetic":
-        return synthetic_catalog_positions(limit=limit)
-    return propagate_all(limit=limit)
+        # Random per call, so never cached.
+        return await run_in_threadpool(synthetic_catalog_positions, limit)
+    return await cached_in_thread(
+        ("positions", catalog.last_fetched, limit), POSITIONS_TTL_S, propagate_all, None, limit
+    )
 
 
 @app.get("/api/screening")
-async def get_screening(threshold_km: float = 25.0) -> list[dict]:
+async def get_screening(threshold_km: float = Query(25.0, gt=0, le=200)) -> list[dict]:
     """Find candidate close approaches."""
-    if not catalog.entries:
+    if should_refresh():
         await fetch_catalog()
-    return screen_conjunctions(threshold_km=threshold_km)
+    return await cached_in_thread(
+        ("screening", catalog.last_fetched, threshold_km),
+        SCREENING_TTL_S,
+        screen_conjunctions,
+        None,
+        threshold_km,
+    )
 
 
 @app.websocket("/ws")

@@ -291,9 +291,12 @@ export default function Dashboard({
   }, [selectedSat, catalogPositions]);
 
   const filteredPositions = useMemo(() => {
-    if (selectedSat == null) return positions;
+    if (selectedSat == null) {
+      // CelesTrak mode scores every satellite; the default view tracks the ISS.
+      return source === "celestrak" ? positions.filter((p) => p.norad_id === 25544) : positions;
+    }
     return positions.filter((p) => p.norad_id === selectedSat);
-  }, [positions, selectedSat]);
+  }, [positions, selectedSat, source]);
 
   const filteredAnomalies = useMemo(() => {
     if (selectedSat == null) return anomalies;

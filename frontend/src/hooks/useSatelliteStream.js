@@ -8,6 +8,9 @@ const WS_URL =
     : `${window.location.protocol === "https:" ? "wss" : "ws"}://${window.location.host}/ws`);
 
 const RECONNECT_DELAY = 2000;
+// Readings kept per satellite for the telemetry charts.
+const MAX_READINGS_PER_SAT = 120;
+const MAX_ANOMALIES = 200;
 
 export function useSatelliteStream() {
   const [positions, setPositions] = useState([]);
@@ -26,6 +29,28 @@ export function useSatelliteStream() {
   const wsRef = useRef(null);
   const reconnectTimer = useRef(null);
   const catalogTimer = useRef(null);
+  const readingsBySat = useRef(new Map());
+
+  const addReadings = useCallback((readings) => {
+    const map = readingsBySat.current;
+    for (const r of readings) {
+      const key = r.norad_id ?? "iss";
+      const arr = map.get(key) ?? [];
+      arr.push(r);
+      if (arr.length > MAX_READINGS_PER_SAT) arr.shift();
+      map.set(key, arr);
+    }
+    setPositions(
+      Array.from(map.values())
+        .flat()
+        .sort((a, b) => a.timestamp - b.timestamp)
+    );
+  }, []);
+
+  const clearReadings = useCallback(() => {
+    readingsBySat.current.clear();
+    setPositions([]);
+  }, []);
 
   const connect = useCallback(() => {
     if (wsRef.current?.readyState === WebSocket.OPEN) return;
@@ -39,9 +64,16 @@ export function useSatelliteStream() {
       const msg = JSON.parse(event.data);
 
       if (msg.type === "position_update") {
-        setPositions((prev) => [...prev, msg.reading].slice(-200));
+        addReadings([msg.reading]);
+      }
+
+      if (msg.type === "position_batch") {
+        addReadings(msg.readings);
+      }
+
+      if (msg.type === "position_update" || msg.type === "position_batch") {
         if (msg.anomalies?.length > 0) {
-          setAnomalies((prev) => [...prev, ...msg.anomalies].slice(-100));
+          setAnomalies((prev) => [...prev, ...msg.anomalies].slice(-MAX_ANOMALIES));
         }
         if (msg.stats) {
           setStats(msg.stats);
@@ -51,6 +83,8 @@ export function useSatelliteStream() {
 
       if (msg.type === "source_changed") {
         setSource(msg.source);
+        clearReadings();
+        setAnomalies([]);
       }
     };
 
@@ -60,11 +94,11 @@ export function useSatelliteStream() {
     };
 
     ws.onerror = () => ws.close();
-  }, []);
+  }, [addReadings, clearReadings]);
 
   const switchSource = useCallback(async (mode) => {
     await fetch(`${API_BASE}/api/source/${mode}`, { method: "POST" });
-    setPositions([]);
+    clearReadings();
     setAnomalies([]);
     setStats((prev) => ({
       ...prev,
@@ -72,7 +106,7 @@ export function useSatelliteStream() {
       total_anomalies: 0,
       anomalies_by_type: {},
     }));
-  }, []);
+  }, [clearReadings]);
 
   const searchCatalog = useCallback(async (query) => {
     if (!query || query.length < 1) return [];

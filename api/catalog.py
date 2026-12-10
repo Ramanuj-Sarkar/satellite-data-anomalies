@@ -7,6 +7,7 @@ The catalog is cached for two hours.
 
 from __future__ import annotations
 
+import asyncio
 import math
 import time
 from dataclasses import dataclass, field
@@ -19,6 +20,8 @@ from sgp4.api import Satrec, jday
 CELESTRAK_GROUPS = ["stations", "visual", "weather", "science"]
 CELESTRAK_BASE = "https://celestrak.org/NORAD/elements/gp.php"
 CATALOG_TTL = 7200  # 2 hours
+RETRY_BASE_DELAY = 30.0
+RETRY_MAX_DELAY = 900.0
 
 EARTH_RADIUS_KM = 6371.0
 
@@ -38,50 +41,99 @@ class CatalogState:
     last_fetched: float = 0.0
     fetch_error: str | None = None
     fetching: bool = False
+    consecutive_failures: int = 0
+    next_retry: float = 0.0  # don't hit CelesTrak again before this time
 
 
 catalog = CatalogState()
 
 
+async def _fetch_group(client: httpx.AsyncClient, group: str) -> list[dict]:
+    resp = await client.get(f"{CELESTRAK_BASE}?GROUP={group}&FORMAT=json")
+    resp.raise_for_status()
+    return resp.json()
+
+
+def _build_entries(omm_list: list[dict]) -> dict[int, SatelliteEntry]:
+    entries: dict[int, SatelliteEntry] = {}
+    for omm_data in omm_list:
+        norad_id = omm_data.get("NORAD_CAT_ID", 0)
+        if norad_id == 0:
+            continue
+        try:
+            sat = Satrec()
+            sgp4_omm.initialize(sat, omm_data)
+        except Exception:
+            continue
+        entries[norad_id] = SatelliteEntry(
+            norad_id=norad_id,
+            name=omm_data.get("OBJECT_NAME", f"SAT-{norad_id}"),
+            satrec=sat,
+            object_type=omm_data.get("OBJECT_TYPE", ""),
+            intl_designator=omm_data.get("OBJECT_ID", ""),
+        )
+    return entries
+
+
+def _record_failure(message: str) -> None:
+    catalog.fetch_error = message
+    catalog.consecutive_failures += 1
+    delay = min(RETRY_MAX_DELAY, RETRY_BASE_DELAY * 2 ** (catalog.consecutive_failures - 1))
+    catalog.next_retry = time.time() + delay
+
+
 async def fetch_catalog() -> None:
+    """Fetch all groups in parallel.
+
+    On failure the last good catalog keeps being served, and retries back off
+    exponentially so callers cannot hammer CelesTrak.
+    """
     if catalog.fetching:
         return
     catalog.fetching = True
     try:
         headers = {"User-Agent": "Mozilla/5.0 (compatible; OrbitalMonitor/1.0)"}
         async with httpx.AsyncClient(timeout=30, headers=headers, follow_redirects=True) as client:
-            omm_list = []
-            for group in CELESTRAK_GROUPS:
-                url = f"{CELESTRAK_BASE}?GROUP={group}&FORMAT=json"
-                resp = await client.get(url)
-                resp.raise_for_status()
-                omm_list.extend(resp.json())
-
-        entries: dict[int, SatelliteEntry] = {}
-        for omm_data in omm_list:
-            norad_id = omm_data.get("NORAD_CAT_ID", 0)
-            if norad_id == 0:
-                continue
-            try:
-                sat = Satrec()
-                sgp4_omm.initialize(sat, omm_data)
-            except Exception:
-                continue
-            entries[norad_id] = SatelliteEntry(
-                norad_id=norad_id,
-                name=omm_data.get("OBJECT_NAME", f"SAT-{norad_id}"),
-                satrec=sat,
-                object_type=omm_data.get("OBJECT_TYPE", ""),
-                intl_designator=omm_data.get("OBJECT_ID", ""),
+            results = await asyncio.gather(
+                *(_fetch_group(client, g) for g in CELESTRAK_GROUPS), return_exceptions=True
             )
 
+        errors = [f"{g}: {r}" for g, r in zip(CELESTRAK_GROUPS, results) if isinstance(r, BaseException)]
+        omm_list = [item for r in results if not isinstance(r, BaseException) for item in r]
+
+        if errors and catalog.entries:
+            # Never replace a complete catalog with a partial one.
+            _record_failure("; ".join(errors))
+            return
+        if not omm_list:
+            _record_failure("; ".join(errors) or "empty catalog response")
+            return
+
+        entries = await asyncio.to_thread(_build_entries, omm_list)
+        if not entries:
+            _record_failure("no valid satellites in catalog response")
+            return
+
         catalog.entries = entries
-        catalog.last_fetched = time.time()
-        catalog.fetch_error = None
+        if errors:
+            # Partial first load: serve it, but retry the missing groups soon.
+            _record_failure("partial catalog: " + "; ".join(errors))
+        else:
+            catalog.last_fetched = time.time()
+            catalog.fetch_error = None
+            catalog.consecutive_failures = 0
+            catalog.next_retry = 0.0
     except Exception as exc:
-        catalog.fetch_error = str(exc)
+        _record_failure(str(exc))
     finally:
         catalog.fetching = False
+
+
+def should_refresh() -> bool:
+    """True when the catalog is missing or stale and the back-off has elapsed."""
+    if time.time() < catalog.next_retry:
+        return False
+    return not catalog.entries or is_catalog_stale()
 
 
 def is_catalog_stale() -> bool:

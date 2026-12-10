@@ -1,8 +1,9 @@
 __pycache__/
-.idea/
+.idea
 *.pyc
 *.pyo
 data/*.db
 data/*.db-shm
 data/*.db-wal
 .env
+.venv
